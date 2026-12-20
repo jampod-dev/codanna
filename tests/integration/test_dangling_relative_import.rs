@@ -880,6 +880,7 @@ fn dangling_owned_name_never_reaches_disambiguate() {
         module_path: Some("app.main".into()),
         language_id: js(),
         separator: ".",
+        peer_languages: &[],
     };
     let result = ambiguous_cache().resolve("sharedTarget", &caller, None, &[]);
     assert!(

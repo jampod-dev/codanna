@@ -128,6 +128,38 @@ pub trait LanguageParser: Send + Sync {
     fn find_inherent_methods(&mut self, _code: &str) -> Vec<(String, String, Range)> {
         Vec::new()
     }
+
+    /// Tell the parser which file the next `parse` / `find_*` calls read.
+    ///
+    /// Parsers are cached and reused across files, so this is called before
+    /// each file. Languages whose symbols take their name from the file
+    /// (Vue single-file components) override it. Default: ignored.
+    fn set_source_path(&mut self, _path: &std::path::Path) {}
+
+    /// Relationships whose endpoint names are not slices of `code`.
+    ///
+    /// The zero-copy `find_*` methods can only name endpoints that appear in
+    /// the source text. A language that names a symbol from outside it (a Vue
+    /// component named after its file) reports that symbol's relationships
+    /// here. Default: none.
+    fn find_owned_relationships(&mut self, _code: &str) -> Vec<OwnedRelationship> {
+        Vec::new()
+    }
+}
+
+/// A relationship with owned endpoint names, from
+/// [`LanguageParser::find_owned_relationships`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedRelationship {
+    /// Name of the source symbol
+    pub from_name: String,
+    /// Definition range of the source symbol
+    pub from_range: Range,
+    /// Name of the target symbol
+    pub to_name: String,
+    /// Location of the reference
+    pub to_range: Range,
+    pub kind: crate::RelationKind,
 }
 
 /// Trait for creating language parsers

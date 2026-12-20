@@ -208,6 +208,16 @@ pub trait LanguageBehavior: Send + Sync {
         }
     }
 
+    /// Other languages whose public symbols this language's files can reach
+    /// by bare name, without an import: the last resolution tier also looks
+    /// there. Vue templates and `<script setup>` call auto-imported
+    /// TypeScript and JavaScript (Nuxt, `unplugin-auto-import`).
+    ///
+    /// Default: none, so bare names only resolve within the language.
+    fn peer_languages(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Calculate the module path from a file path according to language conventions
     ///
     /// This method converts a file system path to a language-specific module path.

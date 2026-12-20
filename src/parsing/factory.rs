@@ -9,7 +9,7 @@ use super::{
     JavaScriptBehavior, JavaScriptParser, KotlinBehavior, KotlinParser, Language, LanguageBehavior,
     LanguageId, LanguageParser, LuaBehavior, LuaParser, PhpBehavior, PhpParser, PythonBehavior,
     PythonParser, RustBehavior, RustParser, SwiftBehavior, SwiftParser, TypeScriptBehavior,
-    TypeScriptParser, get_registry,
+    TypeScriptParser, VueBehavior, VueParser, get_registry,
 };
 use crate::{IndexError, IndexResult, Settings};
 use std::sync::Arc;
@@ -190,6 +190,10 @@ impl ParserFactory {
                 let parser = SwiftParser::new().map_err(|e| IndexError::General(e.to_string()))?;
                 Ok(Box::new(parser))
             }
+            Language::Vue => {
+                let parser = VueParser::new().map_err(|e| IndexError::General(e.to_string()))?;
+                Ok(Box::new(parser))
+            }
         }
     }
 
@@ -336,6 +340,13 @@ impl ParserFactory {
                     behavior: Box::new(SwiftBehavior::new()),
                 }
             }
+            Language::Vue => {
+                let parser = VueParser::new().map_err(|e| IndexError::General(e.to_string()))?;
+                ParserWithBehavior {
+                    parser: Box::new(parser),
+                    behavior: Box::new(VueBehavior::new()),
+                }
+            }
         };
 
         Ok(result)
@@ -378,6 +389,7 @@ impl ParserFactory {
             Language::Rust,
             Language::Swift,
             Language::TypeScript,
+            Language::Vue,
         ]
         .into_iter()
         .filter(|&lang| self.is_language_enabled(lang))

@@ -643,6 +643,7 @@ impl InheritanceResolver for GenericInheritanceResolver {
 ///     module_path: Some("src.components".into()),
 ///     language_id: LanguageId::new("typescript"),
 ///     separator: ".",
+///     peer_languages: &[],
 /// };
 /// let result = cache.resolve("Button", &caller, None, &imports);
 /// ```
@@ -658,6 +659,9 @@ pub struct CallerContext {
     /// check: a foreign separator character inside a directory name
     /// (`crate::widget.old`) must not read as a module boundary.
     pub separator: &'static str,
+    /// Other languages whose symbols the caller can reach by bare name, from
+    /// the caller language's `peer_languages()`. Empty for most languages.
+    pub peer_languages: &'static [&'static str],
 }
 
 impl CallerContext {
@@ -676,7 +680,23 @@ impl CallerContext {
             module_path,
             language_id,
             separator,
+            peer_languages: &[],
         }
+    }
+
+    /// Let bare-name resolution also reach symbols of these languages.
+    pub fn with_peer_languages(mut self, peer_languages: &'static [&'static str]) -> Self {
+        self.peer_languages = peer_languages;
+        self
+    }
+
+    /// Whether the caller can reach a symbol of `language_id` by bare name:
+    /// its own language or a peer.
+    pub fn reaches_language(&self, language_id: Option<&LanguageId>) -> bool {
+        let Some(language_id) = language_id else {
+            return false;
+        };
+        *language_id == self.language_id || self.peer_languages.contains(&language_id.as_str())
     }
 
     /// Create caller context from file and language (no module path).
@@ -689,6 +709,7 @@ impl CallerContext {
             module_path: None,
             language_id,
             separator: "::",
+            peer_languages: &[],
         }
     }
 

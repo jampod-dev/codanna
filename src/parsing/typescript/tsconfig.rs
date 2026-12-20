@@ -111,33 +111,28 @@ pub fn resolve_extends_chain(
     let mut config = read_tsconfig(&canonical_path)?;
 
     // If this config extends another, resolve the parent first
-    if let Some(extends_path) = &config.extends {
-        let parent_path = if Path::new(extends_path).is_absolute() {
-            PathBuf::from(extends_path)
-        } else {
-            canonical_path
-                .parent()
-                .ok_or_else(|| {
-                    ResolutionError::invalid_cache(format!(
-                        "Cannot resolve parent directory for: {}",
-                        crate::parsing::paths::render_absolute_path(&canonical_path).display()
-                    ))
-                })?
-                .join(extends_path)
-        };
+    if let Some(extends_path) = config.extends.clone() {
+        let config_dir = canonical_path.parent().ok_or_else(|| {
+            ResolutionError::invalid_cache(format!(
+                "Cannot resolve parent directory for: {}",
+                crate::parsing::paths::render_absolute_path(&canonical_path).display()
+            ))
+        })?;
 
-        // Add .json extension if not present
-        let parent_path = if parent_path.extension().is_none() {
-            parent_path.with_extension("json")
-        } else {
-            parent_path
-        };
-
-        // Recursively resolve parent
-        let parent_config = resolve_extends_chain(&parent_path, visited)?;
-
-        // Merge parent into child (child overrides parent)
-        config = merge_tsconfig(parent_config, config);
+        match crate::parsing::paths::locate_extended_config(config_dir, &extends_path) {
+            Some(parent_path) => {
+                // Recursively resolve parent, then merge (child overrides parent)
+                let parent_config = resolve_extends_chain(&parent_path, visited)?;
+                config = merge_tsconfig(parent_config, config);
+            }
+            None => {
+                // The config's own settings (paths, baseUrl) still apply
+                tracing::warn!(
+                    "[typescript] {}: extended config '{extends_path}' not found; using this config without it",
+                    crate::parsing::paths::render_absolute_path(&canonical_path).display()
+                );
+            }
+        }
     }
 
     visited.remove(&canonical_path);
@@ -323,6 +318,65 @@ mod tests {
         println!("✓ Parsed project root tsconfig.json:");
         println!("  baseUrl: {:?}", config.compilerOptions.baseUrl);
         println!("  paths: {:#?}", config.compilerOptions.paths);
+    }
+
+    #[test]
+    fn extends_resolves_package_configs_from_node_modules() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let package_dir = root.join("node_modules/@vue/tsconfig");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("tsconfig.dom.json"),
+            r#"{ "compilerOptions": { "baseUrl": "./from-package" } }"#,
+        )
+        .unwrap();
+        let bare_package = root.join("node_modules/@tsconfig/node24");
+        fs::create_dir_all(&bare_package).unwrap();
+        fs::write(
+            bare_package.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "paths": { "~node/*": ["./node/*"] } } }"#,
+        )
+        .unwrap();
+
+        let app = root.join("tsconfig.app.json");
+        fs::write(
+            &app,
+            r#"{
+                // create-vue layout
+                "extends": "@vue/tsconfig/tsconfig.dom.json",
+                "compilerOptions": { "paths": { "@/*": ["./src/*"] } }
+            }"#,
+        )
+        .unwrap();
+        let node = root.join("tsconfig.node.json");
+        fs::write(&node, r#"{ "extends": "@tsconfig/node24" }"#).unwrap();
+
+        let mut visited = std::collections::HashSet::new();
+        let config = resolve_extends_chain(&app, &mut visited).unwrap();
+        assert_eq!(config.compilerOptions.baseUrl.as_deref(), Some("./from-package"));
+        assert!(config.compilerOptions.paths.contains_key("@/*"));
+
+        let config = resolve_extends_chain(&node, &mut visited).unwrap();
+        assert!(config.compilerOptions.paths.contains_key("~node/*"));
+    }
+
+    #[test]
+    fn extends_missing_parent_keeps_own_settings() {
+        let temp = TempDir::new().unwrap();
+        let app = temp.path().join("tsconfig.app.json");
+        fs::write(
+            &app,
+            r#"{
+                "extends": "@vue/tsconfig/tsconfig.dom.json",
+                "compilerOptions": { "paths": { "@/*": ["./src/*"] } }
+            }"#,
+        )
+        .unwrap();
+
+        let mut visited = std::collections::HashSet::new();
+        let config = resolve_extends_chain(&app, &mut visited).unwrap();
+        assert!(config.compilerOptions.paths.contains_key("@/*"));
     }
 
     #[test]

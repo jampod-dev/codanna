@@ -90,6 +90,7 @@ impl<'de> Deserialize<'de> for LanguageId {
             "rust" => "rust",
             "swift" => "swift",
             "typescript" => "typescript",
+            "vue" => "vue",
             // For unknown languages, we leak the string to get 'static lifetime
             // This is safe because language identifiers are typically created once
             // at startup and live for the entire program
@@ -381,6 +382,7 @@ fn initialize_registry(registry: &mut LanguageRegistry) {
     super::python::register(registry);
     super::php::register(registry);
     super::typescript::register(registry);
+    super::vue::register(registry);
     super::javascript::register(registry);
     super::go::register(registry);
     super::c::register(registry);

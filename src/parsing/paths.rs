@@ -156,6 +156,33 @@ pub fn render_absolute_path(path: &Path) -> &Path {
     path
 }
 
+/// The config file an `extends` value names, as TypeScript resolves it:
+/// paths relative to the extending config's directory, and package
+/// specifiers (`@vue/tsconfig/tsconfig.dom.json`, `@tsconfig/node24`) from
+/// the nearest `node_modules`. `None` when no such file exists.
+pub fn locate_extended_config(config_dir: &Path, specifier: &str) -> Option<PathBuf> {
+    let is_path = specifier.starts_with('.') || Path::new(specifier).is_absolute();
+    if is_path {
+        return existing_config(config_dir.join(specifier));
+    }
+    config_dir.ancestors().find_map(|dir| {
+        let package_path = dir.join("node_modules").join(specifier);
+        existing_config(package_path.clone())
+            .or_else(|| existing_config(package_path.join("tsconfig.json")))
+    })
+}
+
+/// `path` if it is a file, else `path` with `.json` appended if that is
+fn existing_config(path: PathBuf) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path);
+    }
+    let mut with_json = path.into_os_string();
+    with_json.push(".json");
+    let with_json = PathBuf::from(with_json);
+    with_json.is_file().then_some(with_json)
+}
+
 /// Strip file extension from a path string.
 ///
 /// Extensions from the registry do NOT include the dot (e.g., "rs", "py").

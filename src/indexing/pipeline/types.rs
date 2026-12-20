@@ -868,13 +868,14 @@ impl PipelineSymbolCache for SymbolLookupCache {
             }
         }
 
-        // Tier 3: Same language with three-level visibility check
+        // Tier 3: Same language (or a peer the caller's language names, e.g.
+        // Vue reaching TypeScript) with three-level visibility check
         // Visibility: same file → same module → different module (must be Public)
         let same_language: Vec<_> = candidates
             .iter()
             .filter_map(|&id| {
                 let sym = self.by_id.get(&id)?;
-                if sym.language_id.as_ref() != Some(&caller.language_id) {
+                if !caller.reaches_language(sym.language_id.as_ref()) {
                     return None;
                 }
                 // Three-level visibility check:
@@ -906,8 +907,8 @@ impl PipelineSymbolCache for SymbolLookupCache {
             return ResolveResult::Ambiguous(same_language);
         }
 
-        // No cross-language fallback - return NotFound
-        // Cross-language resolution causes incorrect relationships
+        // No fallback beyond peer languages - return NotFound
+        // Unrestricted cross-language resolution causes incorrect relationships
         ResolveResult::NotFound
     }
 
@@ -1430,6 +1431,45 @@ mod tests {
 
     fn python_id() -> LanguageId {
         LanguageId::new("python")
+    }
+
+    #[test]
+    fn test_bare_name_tier_reaches_peer_languages_only() {
+        use crate::parsing::PipelineSymbolCache;
+
+        let cache = SymbolLookupCache::new();
+        let mut composable = Symbol::new(
+            SymbolId::new(1).unwrap(),
+            "useCart",
+            SymbolKind::Function,
+            FileId::new(2).unwrap(),
+            Range::new(1, 0, 9, 1),
+        );
+        composable.module_path = Some("app.composables.use-cart".into());
+        composable.visibility = crate::Visibility::Public;
+        composable.language_id = Some(LanguageId::new("typescript"));
+        cache.insert(composable);
+
+        let vue_caller = CallerContext::new(
+            FileId::new(1).unwrap(),
+            Some("app.components.top-nav".into()),
+            LanguageId::new("vue"),
+            ".",
+        );
+
+        // Without peers, bare names stay within the caller's language
+        let result = cache.resolve("useCart", &vue_caller, None, &[]);
+        assert_eq!(result, ResolveResult::NotFound);
+
+        // A peer language's public symbol is reachable
+        let with_peers = vue_caller.with_peer_languages(&["typescript", "javascript"]);
+        let result = cache.resolve("useCart", &with_peers, None, &[]);
+        assert_eq!(result, ResolveResult::Found(SymbolId::new(1).unwrap()));
+
+        // Other languages stay out of reach
+        let python_only = with_peers.with_peer_languages(&["python"]);
+        let result = cache.resolve("useCart", &python_only, None, &[]);
+        assert_eq!(result, ResolveResult::NotFound);
     }
 
     #[test]

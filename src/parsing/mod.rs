@@ -24,6 +24,7 @@ pub mod resolution;
 pub mod rust;
 pub mod swift;
 pub mod typescript;
+pub mod vue;
 
 pub use c::{CBehavior, CParser};
 pub use clojure::{ClojureBehavior, ClojureParser};
@@ -44,8 +45,8 @@ pub use language_behavior::{
 pub use lua::{LuaBehavior, LuaParser};
 pub use method_call::{MethodCall, MethodCallResolver};
 pub use parser::{
-    HandledNode, LanguageParser, NodeTracker, NodeTrackingState, safe_substring_window,
-    safe_truncate_str, truncate_for_display,
+    HandledNode, LanguageParser, NodeTracker, NodeTrackingState, OwnedRelationship,
+    safe_substring_window, safe_truncate_str, truncate_for_display,
 };
 pub use paths::{
     normalize_for_module_path, strip_extension, strip_source_root, strip_source_root_owned,
@@ -60,3 +61,4 @@ pub use resolution::{
 pub use rust::{RustBehavior, RustParser};
 pub use swift::{SwiftBehavior, SwiftParser};
 pub use typescript::{TypeScriptBehavior, TypeScriptParser};
+pub use vue::{VueBehavior, VueParser};

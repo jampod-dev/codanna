@@ -112,33 +112,28 @@ pub fn resolve_extends_chain(
     let mut config = read_jsconfig(&canonical_path)?;
 
     // If this config extends another, resolve the parent first
-    if let Some(extends_path) = &config.extends {
-        let parent_path = if Path::new(extends_path).is_absolute() {
-            PathBuf::from(extends_path)
-        } else {
-            canonical_path
-                .parent()
-                .ok_or_else(|| {
-                    ResolutionError::invalid_cache(format!(
-                        "Cannot resolve parent directory for: {}",
-                        crate::parsing::paths::render_absolute_path(&canonical_path).display()
-                    ))
-                })?
-                .join(extends_path)
-        };
+    if let Some(extends_path) = config.extends.clone() {
+        let config_dir = canonical_path.parent().ok_or_else(|| {
+            ResolutionError::invalid_cache(format!(
+                "Cannot resolve parent directory for: {}",
+                crate::parsing::paths::render_absolute_path(&canonical_path).display()
+            ))
+        })?;
 
-        // Add .json extension if not present
-        let parent_path = if parent_path.extension().is_none() {
-            parent_path.with_extension("json")
-        } else {
-            parent_path
-        };
-
-        // Recursively resolve parent
-        let parent_config = resolve_extends_chain(&parent_path, visited)?;
-
-        // Merge parent into child (child overrides parent)
-        config = merge_jsconfig(parent_config, config);
+        match crate::parsing::paths::locate_extended_config(config_dir, &extends_path) {
+            Some(parent_path) => {
+                // Recursively resolve parent, then merge (child overrides parent)
+                let parent_config = resolve_extends_chain(&parent_path, visited)?;
+                config = merge_jsconfig(parent_config, config);
+            }
+            None => {
+                // The config's own settings (paths, baseUrl) still apply
+                tracing::warn!(
+                    "[javascript] {}: extended config '{extends_path}' not found; using this config without it",
+                    crate::parsing::paths::render_absolute_path(&canonical_path).display()
+                );
+            }
+        }
     }
 
     visited.remove(&canonical_path);

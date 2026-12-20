@@ -199,7 +199,9 @@ fn parse_with_parser(
         .as_deref()
         .and_then(|b| compute_module_path(b, &content.path, settings, module_root));
 
-    // Parse symbols
+    // Parse symbols. The parser is reused across files, so name the file
+    // first for languages that derive symbol names from it.
+    parser.set_source_path(&content.path);
     let symbols = parser.parse(&content.content, dummy_file_id, &mut counter);
 
     // Convert to RawSymbols (strip the dummy ID)
@@ -471,6 +473,25 @@ fn extract_relationships(parser: &mut dyn LanguageParser, content: &str) -> Vec<
             def_range, // to_range = where method is defined
             crate::RelationKind::Defines,
         ));
+    }
+
+    // Relationships whose endpoint names are not in the source text
+    // (e.g. a Vue component named after its file)
+    for owned in parser.find_owned_relationships(content) {
+        let mut relationship = RawRelationship::new(
+            owned.from_name,
+            owned.from_range,
+            owned.to_name,
+            owned.to_range,
+            owned.kind,
+        );
+        if owned.kind == crate::RelationKind::Calls {
+            relationship = relationship.with_metadata(
+                crate::relationship::RelationshipMetadata::new()
+                    .at_position(owned.to_range.start_line, owned.to_range.start_column),
+            );
+        }
+        relationships.push(relationship);
     }
 
     relationships
