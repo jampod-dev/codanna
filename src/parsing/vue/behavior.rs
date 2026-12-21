@@ -53,6 +53,10 @@ impl LanguageBehavior for VueBehavior {
         &["typescript", "javascript"]
     }
 
+    fn is_broadcast_call(&self, name: &str) -> bool {
+        self.script.is_broadcast_call(name)
+    }
+
     fn configure_symbol(&self, symbol: &mut crate::Symbol, module_path: Option<&str>) {
         self.script.configure_symbol(symbol, module_path);
     }

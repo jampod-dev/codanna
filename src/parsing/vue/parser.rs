@@ -17,6 +17,7 @@
 
 use crate::parsing::method_call::MethodCall;
 use crate::parsing::typescript::TypeScriptParser;
+use crate::parsing::vue::channels::{self, ScanScope, component_channel};
 use crate::parsing::{
     Import, Language, LanguageParser, NodeTracker, NodeTrackingState, OwnedRelationship,
 };
@@ -24,7 +25,7 @@ use crate::symbol::ScopeContext;
 use crate::types::SymbolCounter;
 use crate::{FileId, Range, RelationKind, Symbol, SymbolKind, Visibility};
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser, Point, Tree};
 
@@ -41,6 +42,190 @@ const BUILT_IN_TAGS: &[&str] = &[
     "Template",
     "Transition",
     "TransitionGroup",
+];
+
+/// Native HTML and SVG elements, which Vue never resolves as components
+/// (the lists Vue's compiler checks with `isHTMLTag` / `isSVGTag`)
+const NATIVE_TAGS: &[&str] = &[
+    // HTML
+    "a",
+    "abbr",
+    "address",
+    "area",
+    "article",
+    "aside",
+    "audio",
+    "b",
+    "base",
+    "bdi",
+    "bdo",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "canvas",
+    "caption",
+    "center",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "data",
+    "datalist",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "dialog",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "font",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "i",
+    "iframe",
+    "img",
+    "input",
+    "ins",
+    "kbd",
+    "label",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "map",
+    "mark",
+    "marquee",
+    "menu",
+    "meta",
+    "meter",
+    "nav",
+    "noscript",
+    "object",
+    "ol",
+    "optgroup",
+    "option",
+    "output",
+    "p",
+    "param",
+    "picture",
+    "pre",
+    "progress",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "script",
+    "search",
+    "section",
+    "select",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "style",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "title",
+    "tr",
+    "track",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "video",
+    "wbr",
+    // SVG and MathML
+    "animate",
+    "animateMotion",
+    "animateTransform",
+    "circle",
+    "clipPath",
+    "defs",
+    "desc",
+    "ellipse",
+    "feBlend",
+    "feColorMatrix",
+    "feComponentTransfer",
+    "feComposite",
+    "feConvolveMatrix",
+    "feDiffuseLighting",
+    "feDisplacementMap",
+    "feDistantLight",
+    "feDropShadow",
+    "feFlood",
+    "feFuncA",
+    "feFuncB",
+    "feFuncG",
+    "feFuncR",
+    "feGaussianBlur",
+    "feImage",
+    "feMerge",
+    "feMergeNode",
+    "feMorphology",
+    "feOffset",
+    "fePointLight",
+    "feSpecularLighting",
+    "feSpotLight",
+    "feTile",
+    "feTurbulence",
+    "filter",
+    "foreignObject",
+    "g",
+    "image",
+    "line",
+    "linearGradient",
+    "marker",
+    "mask",
+    "math",
+    "metadata",
+    "mpath",
+    "path",
+    "pattern",
+    "polygon",
+    "polyline",
+    "radialGradient",
+    "rect",
+    "set",
+    "stop",
+    "svg",
+    "switch",
+    "symbol",
+    "text",
+    "textPath",
+    "tspan",
+    "use",
+    "view",
 ];
 
 /// Script `lang` values the TypeScript grammar can read
@@ -67,6 +252,49 @@ const HANDLED_NODE_KINDS: &[&str] = &[
     "raw_text",
     "comment",
 ];
+
+/// Options API keys whose object value holds component members
+const MEMBER_GROUP_OPTIONS: &[&str] = &["methods", "computed", "watch"];
+
+/// Functions inside an object-form member (`{ handler() {}, deep: true }`,
+/// `{ get() {}, set(value) {} }`)
+const NESTED_MEMBER_NAMES: &[&str] = &["handler", "get", "set"];
+
+/// A member of an Options API component (`methods`, `computed`, `watch`
+/// entries and option-level functions such as `data()` or `mounted()`),
+/// in script-block coordinates
+struct OptionsMember {
+    name: String,
+    range: Range,
+    signature: String,
+    doc_comment: Option<String>,
+}
+
+/// A call found outside the TypeScript parser's attribution, in file
+/// coordinates: its callee (or channel) and the symbol that makes it, when
+/// that is not the component (an Options API member, a listener)
+struct PendingCall {
+    callee: String,
+    range: Range,
+    owner: Option<(String, Range)>,
+}
+
+impl PendingCall {
+    fn into_method_call(self, component: &str, component_range: Range) -> MethodCall {
+        let (caller, caller_range) = self
+            .owner
+            .unwrap_or_else(|| (component.to_string(), component_range));
+        call_from(&caller, caller_range, &self.callee, self.range)
+    }
+}
+
+/// A parent's listener for a child component's event: `@save` on
+/// `<user-card>`, or `v-model` (the `update:modelValue`/`input` events)
+struct TemplateListener {
+    channels: Vec<String>,
+    range: Range,
+    signature: String,
+}
 
 /// Where a script block's text sits in the SFC
 struct ScriptBlock {
@@ -189,9 +417,73 @@ impl VueParser {
         found
     }
 
+    /// Members of the Options API component a script block default-exports
+    /// (`export default { ... }` or `export default defineComponent({ ... })`)
+    fn options_members(&mut self, script: &str) -> Vec<OptionsMember> {
+        let Some(tree) = self.script_tree_parser.parse(script, None) else {
+            return Vec::new();
+        };
+        let Some(options) = component_options(tree.root_node()) else {
+            return Vec::new();
+        };
+        member_nodes(options, script)
+            .into_iter()
+            .filter_map(|member| {
+                Some(OptionsMember {
+                    name: member_name(member, script)?,
+                    range: node_range(member),
+                    signature: member_signature(member, script),
+                    doc_comment: self.script_parser.extract_doc_comment(&member, script),
+                })
+            })
+            .collect()
+    }
+
+    /// Symbols for a block's Options API members, in file coordinates.
+    /// Members the TypeScript parser already reported are skipped.
+    fn options_member_symbols(
+        &mut self,
+        block: &ScriptBlock,
+        script: &str,
+        existing: &[Symbol],
+        file_id: FileId,
+        counter: &mut SymbolCounter,
+    ) -> Vec<Symbol> {
+        let component = self.component_name();
+        let mut symbols = Vec::new();
+        for member in self.options_members(script) {
+            let range = shift_range(member.range, block.origin);
+            let reported = existing
+                .iter()
+                .any(|s| *s.name == *member.name && s.range.start_line == range.start_line);
+            if reported {
+                continue;
+            }
+            let symbol = Symbol::new(
+                counter.next_id(),
+                member.name,
+                SymbolKind::Method,
+                file_id,
+                range,
+            )
+            .with_signature(member.signature)
+            .with_visibility(Visibility::Public)
+            .with_scope(ScopeContext::ClassMember {
+                class_name: Some(component.as_str().into()),
+            });
+            let Some(doc) = member.doc_comment else {
+                symbols.push(symbol);
+                continue;
+            };
+            symbols.push(symbol.with_doc(doc));
+        }
+        symbols
+    }
+
     /// Calls in a script block that the TypeScript parser reports without a
-    /// caller (top-level code, anonymous callbacks), in file coordinates
-    fn unattributed_script_calls(&mut self, script: &str, origin: Point) -> Vec<(String, Range)> {
+    /// caller (top-level code, anonymous callbacks, `name: function () {}`
+    /// members), in file coordinates
+    fn unattributed_script_calls(&mut self, script: &str, origin: Point) -> Vec<PendingCall> {
         let plain = self
             .script_parser
             .find_calls(script)
@@ -206,19 +498,43 @@ impl VueParser {
             .chain(methods)
             .map(|range| (range.start_line, range.start_column))
             .collect();
+        let members = self.options_members(script);
+        let component = self.component_name();
 
         let Some(tree) = self.script_tree_parser.parse(script, None) else {
             return Vec::new();
         };
-        call_sites(tree.root_node(), script)
+        let root = tree.root_node();
+        let channels = channels::scan_script(root, script, Some(&component));
+        call_sites(root, script)
             .into_iter()
             .filter(|(_, range)| !attributed.contains(&(range.start_line, range.start_column)))
-            .map(|(callee, range)| (callee.to_string(), shift_range(range, origin)))
+            .map(|(callee, range)| {
+                let channel = channels.as_ref().and_then(|c| c.channel_at(range));
+                let endpoint = channels.as_ref().and_then(|c| c.endpoint_at(range));
+                let owner = endpoint
+                    .map(|endpoint| (endpoint.channel.clone(), endpoint.range))
+                    .or_else(|| {
+                        innermost_member(&members, range)
+                            .map(|member| (member.name.clone(), member.range))
+                    });
+                PendingCall {
+                    callee: channel.unwrap_or(callee).to_string(),
+                    range: shift_range(range, origin),
+                    owner: owner.map(|(name, range)| (name, shift_range(range, origin))),
+                }
+            })
             .collect()
     }
 
     /// Calls made from the template, in file coordinates
-    fn template_calls(&mut self, root: Node, code: &str) -> Vec<(String, Range)> {
+    fn template_calls(&mut self, root: Node, code: &str) -> Vec<PendingCall> {
+        let component = self.component_name();
+        let aliases = self.component_aliases(code);
+        let scope = ScanScope {
+            owner: Some(&component),
+            bare_emit: code.contains("defineEmits"),
+        };
         let mut calls = Vec::new();
         let mut stack = template_elements(root);
         while let Some(node) = stack.pop() {
@@ -229,12 +545,13 @@ impl VueParser {
                         text,
                         raw.start_position(),
                         ExpressionForm::Expression,
+                        scope,
                     );
                     calls.extend(found);
                 }
             }
             if node.kind() == "directive_attribute" {
-                calls.extend(self.directive_calls(node, code));
+                calls.extend(self.directive_calls(node, code, scope, &aliases));
             }
             let mut cursor = node.walk();
             stack.extend(node.named_children(&mut cursor));
@@ -242,8 +559,30 @@ impl VueParser {
         calls
     }
 
-    /// Calls in one directive's value
-    fn directive_calls(&mut self, directive: Node, code: &str) -> Vec<(String, Range)> {
+    /// Calls in one directive's value; a listener on a child component
+    /// makes them
+    fn directive_calls(
+        &mut self,
+        directive: Node,
+        code: &str,
+        scope: ScanScope,
+        aliases: &HashMap<String, String>,
+    ) -> Vec<PendingCall> {
+        let owner = template_listener(directive, code, aliases)
+            .and_then(|listener| Some((listener.channels.into_iter().next()?, listener.range)));
+        let mut calls = self.directive_value_calls(directive, code, scope);
+        for call in &mut calls {
+            call.owner.clone_from(&owner);
+        }
+        calls
+    }
+
+    fn directive_value_calls(
+        &mut self,
+        directive: Node,
+        code: &str,
+        scope: ScanScope,
+    ) -> Vec<PendingCall> {
         let Some(value) = value_node(directive) else {
             return Vec::new();
         };
@@ -266,29 +605,36 @@ impl VueParser {
                 &text[offset..],
                 iterable_origin,
                 ExpressionForm::Expression,
+                scope,
             );
         }
 
         // `@click="save"` names the handler: a call to `save`
         let trimmed = text.trim();
         if kind == "v-on" && is_member_path(trimmed) {
-            return vec![(trimmed.to_string(), node_range(value))];
+            return vec![PendingCall {
+                callee: trimmed.to_string(),
+                range: node_range(value),
+                owner: None,
+            }];
         }
 
         if kind == "v-on" {
-            return self.expression_calls(text, origin, ExpressionForm::Statements);
+            return self.expression_calls(text, origin, ExpressionForm::Statements, scope);
         }
 
-        self.expression_calls(text, origin, ExpressionForm::Expression)
+        self.expression_calls(text, origin, ExpressionForm::Expression, scope)
     }
 
-    /// Calls in a template expression starting at `origin` in the file
+    /// Calls in a template expression starting at `origin` in the file;
+    /// `$emit('save')` becomes a send on the component's `save` channel
     fn expression_calls(
         &mut self,
         text: &str,
         origin: Point,
         form: ExpressionForm,
-    ) -> Vec<(String, Range)> {
+        scope: ScanScope,
+    ) -> Vec<PendingCall> {
         let wrapped;
         let (source, origin) = match form {
             ExpressionForm::Statements => (text, origin),
@@ -303,10 +649,133 @@ impl VueParser {
         let Some(tree) = self.expression_parser.parse(source, None) else {
             return Vec::new();
         };
-        call_sites(tree.root_node(), source)
+        let root = tree.root_node();
+        let channels = channels::scan(root, source, scope);
+        call_sites(root, source)
             .into_iter()
-            .map(|(callee, range)| (callee.to_string(), shift_range(range, origin)))
+            .map(|(callee, range)| {
+                let channel = channels.as_ref().and_then(|c| c.channel_at(range));
+                PendingCall {
+                    callee: channel.unwrap_or(callee).to_string(),
+                    range: shift_range(range, origin),
+                    owner: None,
+                }
+            })
             .collect()
+    }
+
+    /// Components the scripts import under another name: `import
+    /// ForumThreadTimeline from './thread-timeline'` maps
+    /// `ForumThreadTimeline` to the file's own component, `ThreadTimeline`,
+    /// which is what that component's events are named after
+    fn component_aliases(&mut self, code: &str) -> HashMap<String, String> {
+        let Some(file_id) = FileId::new(1) else {
+            return HashMap::new();
+        };
+        self.find_imports(code, file_id)
+            .into_iter()
+            .filter(|import| import.name.is_none())
+            .filter_map(|import| {
+                let local = import.alias?;
+                let component = component_name_from_path(Path::new(&import.path))?;
+                (component != local).then_some((local, component))
+            })
+            .collect()
+    }
+
+    /// Callable symbols this file defines, in file coordinates
+    fn callable_symbols(&mut self, code: &str) -> Vec<(String, Range)> {
+        let Some(file_id) = FileId::new(1) else {
+            return Vec::new();
+        };
+        let mut counter = SymbolCounter::new();
+        LanguageParser::parse(self, code, file_id, &mut counter)
+            .into_iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Function | SymbolKind::Method | SymbolKind::Module
+                )
+            })
+            .map(|s| (s.name.to_string(), s.range))
+            .collect()
+    }
+
+    /// Credit each call to a symbol of this file: calls whose reported
+    /// caller is not one (a local arrow function inside a method, a quoted
+    /// watcher key) go to the innermost symbol around them, and the plain
+    /// calls find_calls dropped for that reason come back the same way
+    fn credit_known_callers(&mut self, code: &str, calls: Vec<MethodCall>) -> Vec<MethodCall> {
+        let symbols = self.callable_symbols(code);
+        let is_symbol = |caller: &str| symbols.iter().any(|(name, _)| name == caller);
+        let plain: Vec<MethodCall> = self
+            .find_in_scripts(code, |parser, script| parser.find_calls(script))
+            .into_iter()
+            .filter(|(caller, _, _)| !is_symbol(caller))
+            .map(|(caller, callee, range)| call_from(caller, range, callee, range))
+            .collect();
+
+        let mut seen = HashSet::new();
+        let mut credited = Vec::new();
+        for mut call in calls.into_iter().chain(plain) {
+            if !is_symbol(&call.caller) {
+                let Some((name, range)) = innermost_symbol(&symbols, call.range) else {
+                    continue;
+                };
+                call.caller = name.clone();
+                call.caller_range = Some(*range);
+            }
+            let key = (
+                call.caller.clone(),
+                call.method_name.clone(),
+                call.range.start_line,
+                call.range.start_column,
+            );
+            if seen.insert(key) {
+                credited.push(call);
+            }
+        }
+        credited
+    }
+
+    /// Symbols for the template's child-component listeners
+    fn template_listener_symbols(
+        &mut self,
+        root: Node,
+        code: &str,
+        file_id: FileId,
+        counter: &mut SymbolCounter,
+    ) -> Vec<Symbol> {
+        let component = self.component_name();
+        let aliases = self.component_aliases(code);
+        let mut symbols = Vec::new();
+        let mut stack = template_elements(root);
+        while let Some(node) = stack.pop() {
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+            if node.kind() != "directive_attribute" {
+                continue;
+            }
+            let Some(listener) = template_listener(node, code, &aliases) else {
+                continue;
+            };
+            for channel in listener.channels {
+                let symbol = Symbol::new(
+                    counter.next_id(),
+                    channel,
+                    SymbolKind::Method,
+                    file_id,
+                    listener.range,
+                )
+                .with_signature(listener.signature.as_str())
+                .with_visibility(Visibility::Public)
+                .with_scope(ScopeContext::ClassMember {
+                    class_name: Some(component.as_str().into()),
+                });
+                symbols.push(symbol);
+            }
+        }
+        symbols
     }
 }
 
@@ -335,13 +804,19 @@ impl LanguageParser for VueParser {
         self.register_sfc_nodes(root);
 
         let mut symbols = vec![self.component_symbol(root, code, file_id, symbol_counter)];
+        symbols.extend(self.template_listener_symbols(root, code, file_id, symbol_counter));
         for block in script_blocks(root, code) {
             let script = &code[block.start_byte..block.end_byte];
-            let script_symbols = self.script_parser.parse(script, file_id, symbol_counter);
+            // The trait's parse adds channel endpoints (listeners) to the symbols
+            let script_symbols =
+                LanguageParser::parse(&mut self.script_parser, script, file_id, symbol_counter);
             symbols.extend(script_symbols.into_iter().map(|mut symbol| {
                 symbol.range = shift_range(symbol.range, block.origin);
                 symbol
             }));
+            let members =
+                self.options_member_symbols(&block, script, &symbols, file_id, symbol_counter);
+            symbols.extend(members);
         }
         symbols
     }
@@ -355,7 +830,15 @@ impl LanguageParser for VueParser {
     }
 
     fn find_calls<'a>(&mut self, code: &'a str) -> Vec<(&'a str, &'a str, Range)> {
-        self.find_in_scripts(code, |parser, script| parser.find_calls(script))
+        let calls = self.find_in_scripts(code, |parser, script| parser.find_calls(script));
+        // Calls made from something that is not a symbol (a local arrow
+        // function, a quoted watcher key) come back from find_method_calls,
+        // credited to the symbol around them
+        let symbols = self.callable_symbols(code);
+        calls
+            .into_iter()
+            .filter(|(caller, _, _)| symbols.iter().any(|(name, _)| name == caller))
+            .collect()
     }
 
     fn find_method_calls(&mut self, code: &str) -> Vec<MethodCall> {
@@ -364,8 +847,9 @@ impl LanguageParser for VueParser {
         };
         let root = tree.root_node();
 
+        let component = self.component_name();
+        let component_range = node_range(root);
         let mut calls = Vec::new();
-        let mut component_calls = Vec::new();
         for block in script_blocks(root, code) {
             let script = &code[block.start_byte..block.end_byte];
             for mut call in self.script_parser.find_method_calls(script) {
@@ -373,18 +857,20 @@ impl LanguageParser for VueParser {
                 call.caller_range = call.caller_range.map(|r| shift_range(r, block.origin));
                 calls.push(call);
             }
-            component_calls.extend(self.unattributed_script_calls(script, block.origin));
+            let pending = self.unattributed_script_calls(script, block.origin);
+            calls.extend(
+                pending
+                    .into_iter()
+                    .map(|call| call.into_method_call(&component, component_range)),
+            );
         }
-        component_calls.extend(self.template_calls(root, code));
-
-        let component = self.component_name();
-        let component_range = node_range(root);
+        let template_calls = self.template_calls(root, code);
         calls.extend(
-            component_calls
-                .iter()
-                .map(|(callee, range)| component_call(&component, component_range, callee, *range)),
+            template_calls
+                .into_iter()
+                .map(|call| call.into_method_call(&component, component_range)),
         );
-        calls
+        self.credit_known_callers(code, calls)
     }
 
     fn find_implementations<'a>(&mut self, code: &'a str) -> Vec<(&'a str, &'a str, Range)> {
@@ -436,6 +922,8 @@ impl LanguageParser for VueParser {
 
     fn set_source_path(&mut self, path: &Path) {
         self.source_path = Some(path.to_path_buf());
+        self.script_parser
+            .set_channel_owner(Some(self.component_name()));
     }
 
     fn find_owned_relationships(&mut self, code: &str) -> Vec<OwnedRelationship> {
@@ -445,17 +933,29 @@ impl LanguageParser for VueParser {
         let root = tree.root_node();
         let component = self.component_name();
         let from_range = node_range(root);
-
-        template_components(root, code)
-            .into_iter()
-            .map(|(to_name, to_range)| OwnedRelationship {
+        let relationship =
+            |to_name: String, to_range: Range, kind: RelationKind| OwnedRelationship {
                 from_name: component.clone(),
                 from_range,
                 to_name,
                 to_range,
-                kind: RelationKind::Uses,
-            })
-            .collect()
+                kind,
+            };
+
+        let mut relationships: Vec<OwnedRelationship> = template_components(root, code)
+            .into_iter()
+            .map(|(name, range)| relationship(name, range, RelationKind::Uses))
+            .collect();
+
+        for block in script_blocks(root, code) {
+            let script = &code[block.start_byte..block.end_byte];
+            let defines = self.options_members(script).into_iter().map(|member| {
+                let range = shift_range(member.range, block.origin);
+                relationship(member.name, range, RelationKind::Defines)
+            });
+            relationships.extend(defines);
+        }
+        relationships
     }
 }
 
@@ -495,13 +995,15 @@ pub(crate) fn pascal_case(text: &str) -> String {
         .collect()
 }
 
-/// Component a template tag refers to, if it is not an HTML element or a
-/// Vue built-in: `<UserCard>` and `<user-card>` both give `UserCard`
+/// Component a template tag refers to, if it is not a native element or a
+/// Vue built-in: `<UserCard>`, `<user-card>` and `<usercard>` give
+/// `UserCard`, `UserCard` and `Usercard`. As in Vue, a lowercase tag that is
+/// not a native element can name a registered component (`<lightbox>`).
 pub(crate) fn component_for_tag(tag: &str) -> Option<String> {
-    let is_pascal = tag.chars().next().is_some_and(char::is_uppercase);
-    if !is_pascal && !tag.contains('-') {
+    if NATIVE_TAGS.contains(&tag) {
         return None;
     }
+    let is_pascal = tag.chars().next().is_some_and(char::is_uppercase);
     let name = if is_pascal {
         tag.to_string()
     } else {
@@ -511,6 +1013,66 @@ pub(crate) fn component_for_tag(tag: &str) -> Option<String> {
         return None;
     }
     Some(name)
+}
+
+/// The child-component listener a directive declares, if any: `@save` and
+/// `v-on:save` (not `.native`, which listens to the DOM), `v-model` and
+/// `.sync` bindings
+fn template_listener(
+    directive: Node,
+    code: &str,
+    aliases: &HashMap<String, String>,
+) -> Option<TemplateListener> {
+    let start_tag = directive.parent()?;
+    let tag = first_child_of_kind(start_tag, "tag_name")?;
+    let child = component_for_tag(&code[tag.byte_range()])?;
+    let child = aliases.get(&child).cloned().unwrap_or(child);
+    let argument = directive_argument(directive, code);
+    let events = match (directive_kind(directive, code), argument) {
+        ("v-model", None) => vec!["update:modelValue".to_string(), "input".to_string()],
+        ("v-model", Some(argument)) => vec![format!("update:{argument}")],
+        ("v-on", Some(_)) if has_modifier(directive, code, "native") => return None,
+        ("v-on", Some(argument)) => vec![argument.to_string()],
+        // Vue 2's `:title.sync` listens for `update:title`
+        ("v-bind", Some(argument)) if has_modifier(directive, code, "sync") => {
+            vec![format!("update:{argument}")]
+        }
+        _ => return None,
+    };
+    let directive_text = code[directive.byte_range()]
+        .lines()
+        .next()
+        .unwrap_or_default();
+    Some(TemplateListener {
+        channels: events
+            .iter()
+            .map(|event| component_channel(&child, event))
+            .collect(),
+        range: node_range(directive),
+        signature: format!("<{} {directive_text}>", &code[tag.byte_range()]),
+    })
+}
+
+/// A directive's static argument: `update:showing` in `@update:showing.x`
+fn directive_argument<'a>(directive: Node, code: &'a str) -> Option<&'a str> {
+    let mut cursor = directive.walk();
+    let values: Vec<Node> = directive
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "directive_value")
+        .collect();
+    let first = values.first()?;
+    let last = values.last()?;
+    Some(&code[first.start_byte()..last.end_byte()])
+}
+
+fn has_modifier(directive: Node, code: &str, name: &str) -> bool {
+    let Some(modifiers) = first_child_of_kind(directive, "directive_modifiers") else {
+        return false;
+    };
+    let mut cursor = modifiers.walk();
+    modifiers
+        .named_children(&mut cursor)
+        .any(|modifier| &code[modifier.byte_range()] == name)
 }
 
 /// Components the template uses: custom tags, and `<component :is="Name">`
@@ -556,6 +1118,119 @@ fn dynamic_component(tag: Node, code: &str) -> Option<(String, Range)> {
         return None;
     }
     Some((name.to_string(), node_range(value)))
+}
+
+/// The options object a script default-exports: `export default { ... }`,
+/// or the first argument of `export default defineComponent({ ... })`
+fn component_options(root: Node) -> Option<Node> {
+    let mut cursor = root.walk();
+    let exports: Vec<Node> = root
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "export_statement")
+        .collect();
+    exports.into_iter().find_map(|export| {
+        let mut cursor = export.walk();
+        let is_default = export.children(&mut cursor).any(|c| c.kind() == "default");
+        if !is_default {
+            return None;
+        }
+        options_object(export.child_by_field_name("value")?)
+    })
+}
+
+fn options_object(value: Node) -> Option<Node> {
+    if value.kind() == "object" {
+        return Some(value);
+    }
+    if value.kind() != "call_expression" {
+        return None;
+    }
+    let arguments = value.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let first = arguments.named_children(&mut cursor).next();
+    first.filter(|argument| argument.kind() == "object")
+}
+
+/// Member-defining nodes of an options object: option-level functions
+/// (`data()`, `mounted()`, `setup()`) and the entries of `methods`,
+/// `computed` and `watch`
+fn member_nodes<'tree>(options: Node<'tree>, script: &str) -> Vec<Node<'tree>> {
+    let mut members = Vec::new();
+    let mut cursor = options.walk();
+    let entries: Vec<Node> = options.named_children(&mut cursor).collect();
+    for entry in entries {
+        if entry.kind() == "method_definition" {
+            members.push(entry);
+            continue;
+        }
+        if entry.kind() != "pair" {
+            continue;
+        }
+        let is_group = member_name(entry, script)
+            .is_some_and(|name| MEMBER_GROUP_OPTIONS.contains(&name.as_str()));
+        let Some(group) = entry.child_by_field_name("value") else {
+            continue;
+        };
+        if !is_group || group.kind() != "object" {
+            continue;
+        }
+        let mut group_cursor = group.walk();
+        let group_members: Vec<Node> = group
+            .named_children(&mut group_cursor)
+            .filter(|member| matches!(member.kind(), "method_definition" | "pair"))
+            .collect();
+        for member in group_members {
+            members.push(member);
+            members.extend(nested_members(member, script));
+        }
+    }
+    members
+}
+
+/// `handler`, `get` and `set` functions of an object-form member
+fn nested_members<'tree>(member: Node<'tree>, script: &str) -> Vec<Node<'tree>> {
+    let Some(value) = member.child_by_field_name("value") else {
+        return Vec::new();
+    };
+    if value.kind() != "object" {
+        return Vec::new();
+    }
+    let mut cursor = value.walk();
+    value
+        .named_children(&mut cursor)
+        .filter(|entry| matches!(entry.kind(), "method_definition" | "pair"))
+        .filter(|entry| {
+            member_name(*entry, script)
+                .is_some_and(|name| NESTED_MEMBER_NAMES.contains(&name.as_str()))
+        })
+        .collect()
+}
+
+/// Name of a method or property: `save() {}`, `save: () => {}` and
+/// `'user.name'(value) {}` give `save`, `save` and `user.name`
+fn member_name(member: Node, script: &str) -> Option<String> {
+    let key = member
+        .child_by_field_name("name")
+        .or_else(|| member.child_by_field_name("key"))?;
+    let name = script[key.byte_range()].trim_matches(|c| c == '\'' || c == '"' || c == '`');
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// A member's declaration without its body: `save(event)`,
+/// `total: function ()`, `fullName: {`
+fn member_signature(member: Node, script: &str) -> String {
+    let body = member.child_by_field_name("body").or_else(|| {
+        member
+            .child_by_field_name("value")
+            .and_then(|value| value.child_by_field_name("body"))
+    });
+    let end = body.map_or(member.end_byte(), |body| body.start_byte());
+    let text = &script[member.start_byte()..end];
+    let first_line = text.lines().next().unwrap_or_default();
+    first_line.trim().trim_end_matches("=>").trim().to_string()
 }
 
 /// Top-level `<template>` blocks
@@ -680,19 +1355,48 @@ fn call_sites<'a>(root: Node, source: &'a str) -> Vec<(&'a str, Range)> {
     sites
 }
 
-/// A call made by the component: `a.b.save` calls `save` on `a.b`
-fn component_call(
-    component: &str,
-    component_range: Range,
-    callee: &str,
-    range: Range,
-) -> MethodCall {
+/// The innermost symbol whose range holds `range`'s start
+fn innermost_symbol(symbols: &[(String, Range)], range: Range) -> Option<&(String, Range)> {
+    let start = (range.start_line, range.start_column);
+    symbols
+        .iter()
+        .filter(|(_, symbol)| {
+            let symbol_start = (symbol.start_line, symbol.start_column);
+            let symbol_end = (symbol.end_line, symbol.end_column);
+            symbol_start <= start && start < symbol_end
+        })
+        .min_by_key(|(_, symbol)| (symbol.end_line - symbol.start_line, symbol.end_column))
+}
+
+/// The innermost member whose range holds `range`'s start
+fn innermost_member(members: &[OptionsMember], range: Range) -> Option<&OptionsMember> {
+    let start = (range.start_line, range.start_column);
+    members
+        .iter()
+        .filter(|member| {
+            let member_start = (member.range.start_line, member.range.start_column);
+            let member_end = (member.range.end_line, member.range.end_column);
+            member_start <= start && start < member_end
+        })
+        .min_by_key(|member| {
+            (
+                member.range.end_line - member.range.start_line,
+                member.range.end_column,
+            )
+        })
+}
+
+/// A call made by `caller`: `a.b.save` calls `save` on `a.b`
+fn call_from(caller: &str, caller_range: Range, callee: &str, range: Range) -> MethodCall {
+    if channels::is_channel_name(callee) {
+        return MethodCall::new(caller, callee, range).with_caller_range(caller_range);
+    }
     let Some((receiver, method)) = callee.rsplit_once('.') else {
-        return MethodCall::new(component, callee, range).with_caller_range(component_range);
+        return MethodCall::new(caller, callee, range).with_caller_range(caller_range);
     };
-    let call = MethodCall::new(component, method, range)
+    let call = MethodCall::new(caller, method, range)
         .with_receiver(receiver)
-        .with_caller_range(component_range);
+        .with_caller_range(caller_range);
     if receiver.chars().next().is_some_and(char::is_uppercase) {
         return call.static_method();
     }
@@ -846,7 +1550,12 @@ function handleSelect(user: User) {
     fn tags_map_to_components() {
         assert_eq!(component_for_tag("UserCard"), Some("UserCard".to_string()));
         assert_eq!(component_for_tag("user-card"), Some("UserCard".to_string()));
+        assert_eq!(component_for_tag("lightbox"), Some("Lightbox".to_string()));
         assert_eq!(component_for_tag("div"), None);
+        assert_eq!(component_for_tag("header"), None);
+        assert_eq!(component_for_tag("linearGradient"), None);
+        assert_eq!(component_for_tag("slot"), None);
+        assert_eq!(component_for_tag("template"), None);
         assert_eq!(component_for_tag("transition-group"), None);
         assert_eq!(component_for_tag("KeepAlive"), None);
     }
@@ -923,7 +1632,6 @@ function handleSelect(user: User) {
 
         for expected in [
             ("visibleUsers", None),
-            ("handleSelect", None),
             ("avatarUrl", None),
             ("formatName", None),
             ("save", Some("store")),
@@ -937,6 +1645,13 @@ function handleSelect(user: User) {
                 "missing {expected:?} in {from_component:?}"
             );
         }
+
+        // A handler on a child component is called by the parent's listener
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.caller == "UserCard@select" && c.method_name == "handleSelect")
+        );
 
         // A call inside a named function is the function's, not the component's
         let select_line = line_of(SFC, "track('select')");
@@ -1009,6 +1724,244 @@ export default {
             .collect();
         assert!(names.contains(&("TopNav", "useCart")), "{names:?}");
         assert!(names.contains(&("TopNav", "useCustomer")), "{names:?}");
+    }
+
+    #[test]
+    fn options_api_members_are_component_methods() {
+        let code = r#"<template>
+    <button @click="save">{{ label }}</button>
+</template>
+<script>
+export default defineComponent({
+    data() {
+        return { saving: false };
+    },
+    computed: {
+        label() { return this.saving ? 'Saving' : 'Save'; },
+        fullName: { get() { return ''; }, set(value) {} },
+    },
+    watch: {
+        'form.name'(value) { this.validate(value); },
+        items: {
+            handler: function () { this.load(); },
+            deep: true,
+        },
+    },
+    mounted() {
+        this.load();
+    },
+    methods: {
+        /** Saves the form */
+        save() {
+            this.validate();
+        },
+        validate: function (value) {},
+        load: async () => {},
+    },
+});
+</script>
+"#;
+        let mut parser = parser_for("src/SaveButton.vue");
+        let mut counter = SymbolCounter::new();
+        let symbols = parser.parse(code, FileId::new(1).unwrap(), &mut counter);
+
+        let methods: Vec<&str> = symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Method)
+            .map(|s| &*s.name)
+            .collect();
+        for expected in [
+            "data",
+            "label",
+            "fullName",
+            "form.name",
+            "mounted",
+            "save",
+            "validate",
+            "load",
+        ] {
+            assert!(
+                methods.contains(&expected),
+                "missing {expected} in {methods:?}"
+            );
+        }
+        assert!(!methods.contains(&"methods") && !methods.contains(&"computed"));
+
+        let save = symbols.iter().find(|s| &*s.name == "save").unwrap();
+        assert_eq!(save.range.start_line, line_of(code, "save() {"));
+        assert_eq!(save.signature.as_deref(), Some("save()"));
+        assert_eq!(save.doc_comment.as_deref(), Some("Saves the form"));
+        assert_eq!(
+            save.scope_context,
+            Some(ScopeContext::ClassMember {
+                class_name: Some("SaveButton".into())
+            })
+        );
+
+        // The component defines its members
+        let defines: Vec<String> = parser
+            .find_owned_relationships(code)
+            .into_iter()
+            .filter(|r| r.kind == RelationKind::Defines && r.from_name == "SaveButton")
+            .map(|r| r.to_name)
+            .collect();
+        assert!(defines.contains(&"save".to_string()));
+        assert!(defines.contains(&"mounted".to_string()));
+
+        // Calls inside members belong to the member; template handlers to the component
+        let calls = parser.find_method_calls(code);
+        assert!(calls.iter().any(|c| c.caller == "save"
+            && c.method_name == "validate"
+            && c.receiver.as_deref() == Some("this")));
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.caller == "SaveButton" && c.method_name == "save")
+        );
+
+        // A call in a `name: function () {}` member belongs to the innermost member
+        let load_line = line_of(code, "handler: function () { this.load(); }");
+        let load = calls
+            .iter()
+            .find(|c| c.method_name == "load" && c.range.start_line == load_line)
+            .unwrap();
+        assert_eq!(load.caller, "handler");
+        assert!(methods_named(&symbols, "handler"));
+    }
+
+    fn methods_named(symbols: &[Symbol], name: &str) -> bool {
+        symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Method && &*s.name == name)
+    }
+
+    #[test]
+    fn events_become_channels() {
+        let code = r#"<template>
+    <user-card @save="onSave" v-model="name" @click.native="ignored" :selected-ids.sync="ids" :plain="x"></user-card>
+    <button @click="$emit('close-all')">Close</button>
+</template>
+<script>
+export default {
+    mounted() {
+        this.$bus.$on('login', function () {
+            this.refresh();
+        });
+    },
+    methods: {
+        onSave() {},
+        refresh() {},
+        signOut() {
+            this.$bus.$emit('logout');
+            this.$emit('signed-out');
+        },
+    },
+};
+</script>
+"#;
+        let mut parser = parser_for("src/AccountPanel.vue");
+        let mut counter = SymbolCounter::new();
+        let symbols = parser.parse(code, FileId::new(1).unwrap(), &mut counter);
+
+        for listener in [
+            "$bus/login",
+            "UserCard@save",
+            "UserCard@update:modelValue",
+            "UserCard@input",
+            "UserCard@update:selectedIds",
+        ] {
+            let symbol = symbols.iter().find(|s| &*s.name == listener);
+            let symbol = symbol.unwrap_or_else(|| panic!("missing {listener}"));
+            assert_eq!(symbol.kind, SymbolKind::Method);
+            assert_eq!(
+                symbol.scope_context,
+                Some(ScopeContext::ClassMember {
+                    class_name: Some("AccountPanel".into())
+                })
+            );
+        }
+        assert!(
+            !symbols
+                .iter()
+                .any(|s| s.name.contains("click") || s.name.contains("plain"))
+        );
+        let login = symbols.iter().find(|s| &*s.name == "$bus/login").unwrap();
+        assert_eq!(login.range.start_line, line_of(code, "$on('login'"));
+
+        let calls = parser.find_method_calls(code);
+        let has = |caller: &str, method: &str| {
+            calls
+                .iter()
+                .any(|c| c.caller == caller && c.method_name == method)
+        };
+        // Calls inside a listener belong to it
+        assert!(has("$bus/login", "refresh"), "{calls:#?}");
+        assert!(!has("mounted", "refresh"));
+        // Sends name their channel
+        assert!(has("signOut", "$bus/logout"));
+        assert!(has("signOut", "AccountPanel@signedOut"));
+        assert!(has("AccountPanel", "AccountPanel@closeAll"));
+        // The parent's listener calls the handler
+        assert!(has("UserCard@save", "onSave"));
+        assert!(!has("AccountPanel", "onSave"));
+
+        // The rewritten calls are not reported again as plain calls
+        let plain = parser.find_calls(code);
+        assert!(
+            !plain
+                .iter()
+                .any(|(caller, callee, _)| *caller == "mounted" && callee.contains("refresh"))
+        );
+    }
+
+    #[test]
+    fn calls_from_unindexed_functions_go_to_the_enclosing_symbol() {
+        let code = r#"<template>
+    <forum-timeline @input="onInput"></forum-timeline>
+</template>
+<script>
+import ForumTimeline from './reusable/thread-timeline';
+
+export default {
+    components: { ForumTimeline },
+    created() {
+        const loadUser = async () => {
+            await this.$store.dispatch('ensureUser');
+            track();
+        };
+        loadUser();
+    },
+    watch: {
+        '$store.getters.term'(term) {
+            this.refresh(term);
+        },
+    },
+};
+</script>
+"#;
+        let mut parser = parser_for("src/ForumThread.vue");
+        let calls = parser.find_method_calls(code);
+        let has = |caller: &str, method: &str| {
+            calls
+                .iter()
+                .any(|c| c.caller == caller && c.method_name == method)
+        };
+        assert!(has("created", "actions/ensureUser"), "{calls:#?}");
+        assert!(has("created", "track"));
+        assert!(has("$store.getters.term", "refresh"));
+        assert!(!calls.iter().any(|c| c.caller == "loadUser"));
+        assert!(
+            !parser
+                .find_calls(code)
+                .iter()
+                .any(|(caller, _, _)| *caller == "loadUser")
+        );
+
+        // The listener is named after the imported file's component
+        let mut counter = SymbolCounter::new();
+        let symbols = parser.parse(code, FileId::new(1).unwrap(), &mut counter);
+        assert!(symbols.iter().any(|s| &*s.name == "ThreadTimeline@input"));
+        assert!(has("ThreadTimeline@input", "onInput"));
     }
 
     #[test]

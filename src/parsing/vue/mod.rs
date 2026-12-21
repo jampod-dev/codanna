@@ -22,6 +22,7 @@
 
 pub mod audit;
 pub mod behavior;
+pub(crate) mod channels;
 pub mod definition;
 pub mod parser;
 pub mod resolution;

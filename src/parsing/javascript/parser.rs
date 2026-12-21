@@ -8,6 +8,7 @@
 
 use crate::parsing::Import;
 use crate::parsing::parser::check_recursion_depth;
+use crate::parsing::vue::channels;
 use crate::parsing::{
     LanguageParser, MethodCall, NodeTracker, NodeTrackingState, ParserContext, ScopeType,
 };
@@ -27,6 +28,9 @@ pub struct JavaScriptParser {
     named_exported_symbols: std::collections::HashSet<String>,
     /// Track JSX component usages (caller -> component name)
     component_usages: Vec<(String, String)>,
+    /// The Vue component this script belongs to, set by the Vue parser, so
+    /// component events (`this.$emit('save')`) become channels
+    channel_owner: Option<String>,
 }
 
 impl JavaScriptParser {
@@ -131,6 +135,7 @@ impl JavaScriptParser {
             default_exported_symbols: std::collections::HashSet::new(),
             named_exported_symbols: std::collections::HashSet::new(),
             component_usages: Vec::new(),
+            channel_owner: None,
         })
     }
 
@@ -1728,7 +1733,12 @@ impl LanguageParser for JavaScriptParser {
         file_id: FileId,
         symbol_counter: &mut SymbolCounter,
     ) -> Vec<Symbol> {
-        self.parse(code, file_id, symbol_counter)
+        let mut symbols = self.parse(code, file_id, symbol_counter);
+        let owner = self.channel_owner.as_deref();
+        if let Some(channels) = channels::scan_source(&mut self.parser, code, owner) {
+            symbols.extend(channels.symbols(file_id, symbol_counter));
+        }
+        symbols
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1787,7 +1797,12 @@ impl LanguageParser for JavaScriptParser {
         // Track current function context
         self.extract_calls_recursive(&root, code, None, &mut calls);
 
-        calls
+        // Sends and calls inside listeners or store functions come back,
+        // rewritten, from find_method_calls
+        match channels::scan_script(root, code, self.channel_owner.as_deref()) {
+            Some(channels) => channels.unclaimed(calls),
+            None => calls,
+        }
     }
 
     fn find_method_calls(&mut self, code: &str) -> Vec<MethodCall> {
@@ -1801,7 +1816,13 @@ impl LanguageParser for JavaScriptParser {
 
         self.extract_method_calls_recursive(&root, code, None, &mut method_calls);
 
-        method_calls
+        let Some(channels) = channels::scan_script(root, code, self.channel_owner.as_deref())
+        else {
+            return method_calls;
+        };
+        let mut plain_calls = Vec::new();
+        self.extract_calls_recursive(&root, code, None, &mut plain_calls);
+        channels.merge(plain_calls, method_calls)
     }
 
     fn find_implementations<'a>(&mut self, code: &'a str) -> Vec<(&'a str, &'a str, Range)> {

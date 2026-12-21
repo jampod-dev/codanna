@@ -354,7 +354,10 @@ mod tests {
 
         let mut visited = std::collections::HashSet::new();
         let config = resolve_extends_chain(&app, &mut visited).unwrap();
-        assert_eq!(config.compilerOptions.baseUrl.as_deref(), Some("./from-package"));
+        assert_eq!(
+            config.compilerOptions.baseUrl.as_deref(),
+            Some("./from-package")
+        );
         assert!(config.compilerOptions.paths.contains_key("@/*"));
 
         let config = resolve_extends_chain(&node, &mut visited).unwrap();

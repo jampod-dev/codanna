@@ -97,6 +97,19 @@ impl ResolveStage {
         for unresolved in &context.unresolved_rels {
             stats.total_processed += 1;
 
+            if let Some(targets) = self.resolve_broadcast(unresolved, context) {
+                if targets.is_empty() {
+                    stats.unresolved_no_candidates += 1;
+                    continue;
+                }
+                stats.resolved += targets.len();
+                stats.calls_resolved += targets.len();
+                for resolved in targets {
+                    batch.push(resolved);
+                }
+                continue;
+            }
+
             if let Some(resolved) = self.resolve_one(unresolved, context) {
                 match resolved.kind {
                     RelationKind::Defines => stats.defines_resolved += 1,
@@ -116,6 +129,52 @@ impl ResolveStage {
         }
 
         (batch, stats)
+    }
+
+    /// Resolve a call to a channel (see `LanguageBehavior::is_broadcast_call`)
+    /// to every same-name symbol in a language that also claims the name.
+    /// `None` when the call is not a channel call.
+    fn resolve_broadcast(
+        &self,
+        unresolved: &UnresolvedRelationship,
+        context: &ResolutionContext,
+    ) -> Option<Vec<ResolvedRelationship>> {
+        if unresolved.kind != RelationKind::Calls {
+            return None;
+        }
+        let from_id = unresolved.from_id?;
+        let claims = |language_id: &LanguageId| {
+            self.get_behavior(language_id)
+                .is_some_and(|behavior| behavior.is_broadcast_call(&unresolved.to_name))
+        };
+        let caller_language = self
+            .symbol_cache
+            .get_ref(from_id)
+            .and_then(|sym| sym.language_id)
+            .unwrap_or(context.language_id);
+        if !claims(&caller_language) {
+            return None;
+        }
+
+        let targets = self
+            .symbol_cache
+            .lookup_candidates(&unresolved.to_name)
+            .into_iter()
+            .filter(|&to_id| {
+                let language = self
+                    .symbol_cache
+                    .get_ref(to_id)
+                    .and_then(|sym| sym.language_id);
+                language.is_some_and(|language| claims(&language))
+            })
+            .map(|to_id| ResolvedRelationship {
+                from_id,
+                to_id,
+                kind: RelationKind::Calls,
+                metadata: unresolved.metadata.clone(),
+            })
+            .collect();
+        Some(targets)
     }
 
     /// Resolve a single relationship.

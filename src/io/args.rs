@@ -12,7 +12,10 @@ use std::collections::HashMap;
 /// - `["query:\"error", "handling\""]` gets reconstructed to `query:"error handling"`
 ///
 /// # Returns
-/// - First positional argument (if not a key:value pair)
+/// - First positional argument (if not a key:value pair). An argument is a
+///   pair only when its key looks like a parameter name (lowercase letters,
+///   digits and `_`), so names that contain a colon stay positional:
+///   `$bus/user:login`, `UserCard@update:modelValue`
 /// - HashMap of key:value pairs
 ///
 /// # Example
@@ -24,6 +27,14 @@ use std::collections::HashMap;
 /// assert_eq!(query, Some("unified output".to_string()));
 /// assert_eq!(params.get("limit"), Some(&"3".to_string()));
 /// ```
+/// `limit`, `symbol_id`: keys of `key:value` arguments
+fn is_param_key(key: &str) -> bool {
+    key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key
+            .chars()
+            .all(|c| c == '_' || c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
 pub fn parse_positional_args(args: &[String]) -> (Option<String>, HashMap<String, String>) {
     if args.is_empty() {
         return (None, HashMap::new());
@@ -36,7 +47,7 @@ pub fn parse_positional_args(args: &[String]) -> (Option<String>, HashMap<String
     while i < args.len() {
         let arg = &args[i];
 
-        if let Some((key, value)) = arg.split_once(':') {
+        if let Some((key, value)) = arg.split_once(':').filter(|(key, _)| is_param_key(key)) {
             // This is a key:value pair
             let final_value = if value.starts_with('"') && !value.ends_with('"') {
                 // Opening quote but no closing quote - value was split by shell
@@ -113,6 +124,21 @@ pub fn get_string_param(params: &HashMap<String, String>, key: &str) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_names_with_colons_stay_positional() {
+        let args = vec![
+            "UserCard@update:modelValue".to_string(),
+            "lang:vue".to_string(),
+        ];
+        let (name, params) = parse_positional_args(&args);
+        assert_eq!(name.as_deref(), Some("UserCard@update:modelValue"));
+        assert_eq!(params.get("lang").map(String::as_str), Some("vue"));
+
+        let (name, params) = parse_positional_args(&["$bus/user:login".to_string()]);
+        assert_eq!(name.as_deref(), Some("$bus/user:login"));
+        assert!(params.is_empty());
+    }
 
     #[test]
     fn test_parse_simple_positional() {

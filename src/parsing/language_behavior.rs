@@ -218,6 +218,17 @@ pub trait LanguageBehavior: Send + Sync {
         &[]
     }
 
+    /// Whether a call target names a channel instead of one symbol: an
+    /// event or message that every same-name symbol receives (Vue's
+    /// `$bus/login` listeners, Vuex's `actions/populate`). The resolver links
+    /// such a call to all of them instead of failing closed on the
+    /// ambiguity, in every language that also claims the name.
+    ///
+    /// Default: no channels.
+    fn is_broadcast_call(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Calculate the module path from a file path according to language conventions
     ///
     /// This method converts a file system path to a language-specific module path.

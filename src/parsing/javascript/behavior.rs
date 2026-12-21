@@ -98,6 +98,12 @@ impl LanguageBehavior for JavaScriptBehavior {
         crate::parsing::registry::LanguageId::new("javascript")
     }
 
+    /// Event-bus, component-event and Vuex channels (`$bus/login`,
+    /// `actions/populate`) reach every listener or store function
+    fn is_broadcast_call(&self, name: &str) -> bool {
+        crate::parsing::vue::channels::is_channel_name(name)
+    }
+
     fn configure_symbol(&self, symbol: &mut crate::Symbol, module_path: Option<&str>) {
         // Preserve parser-derived visibility (export detection), only set module path.
         if let Some(path) = module_path {
