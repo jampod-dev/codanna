@@ -157,6 +157,11 @@ impl LanguageBehavior for TypeScriptBehavior {
         crate::parsing::registry::LanguageId::new("typescript")
     }
 
+    /// Members of `export default { ... }` objects
+    fn default_export_owner(&self) -> Option<&'static str> {
+        Some(crate::parsing::javascript::object_methods::DEFAULT_EXPORT_OWNER)
+    }
+
     /// Event-bus, component-event and Vuex channels (`$bus/login`,
     /// `actions/populate`) reach every listener or store function
     fn is_broadcast_call(&self, name: &str) -> bool {
@@ -365,8 +370,21 @@ impl LanguageBehavior for TypeScriptBehavior {
                     }
                 }
             } else if import_path.starts_with("../") {
-                // Just use the path as-is for now
-                import_path.replace('/', ".")
+                // Up one module level per `../` from the importing module's
+                // parent, as the JavaScript behavior does
+                let mut parts: Vec<&str> = importing_mod.split('.').collect();
+                parts.pop();
+                let mut rest = import_path;
+                while let Some(remaining) = rest.strip_prefix("../") {
+                    parts.pop();
+                    rest = remaining;
+                }
+                let rest = rest.trim_start_matches("./").replace('/', ".");
+                parts.retain(|part| !part.is_empty());
+                if !rest.is_empty() {
+                    parts.push(&rest);
+                }
+                parts.join(".")
             } else {
                 // External or absolute
                 import_path.replace('/', ".")

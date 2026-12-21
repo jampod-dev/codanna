@@ -441,22 +441,28 @@ impl VueParser {
 
     /// Symbols for a block's Options API members, in file coordinates.
     /// Members the TypeScript parser already reported are skipped.
+    /// Members the TypeScript parser already reported (as object methods)
+    /// become the component's; the rest are added.
     fn options_member_symbols(
         &mut self,
         block: &ScriptBlock,
         script: &str,
-        existing: &[Symbol],
+        existing: &mut [Symbol],
         file_id: FileId,
         counter: &mut SymbolCounter,
     ) -> Vec<Symbol> {
         let component = self.component_name();
+        let component_scope = ScopeContext::ClassMember {
+            class_name: Some(component.as_str().into()),
+        };
         let mut symbols = Vec::new();
         for member in self.options_members(script) {
             let range = shift_range(member.range, block.origin);
             let reported = existing
-                .iter()
-                .any(|s| *s.name == *member.name && s.range.start_line == range.start_line);
-            if reported {
+                .iter_mut()
+                .find(|s| *s.name == *member.name && s.range.start_line == range.start_line);
+            if let Some(symbol) = reported {
+                symbol.scope_context = Some(component_scope.clone());
                 continue;
             }
             let symbol = Symbol::new(
@@ -468,9 +474,7 @@ impl VueParser {
             )
             .with_signature(member.signature)
             .with_visibility(Visibility::Public)
-            .with_scope(ScopeContext::ClassMember {
-                class_name: Some(component.as_str().into()),
-            });
+            .with_scope(component_scope.clone());
             let Some(doc) = member.doc_comment else {
                 symbols.push(symbol);
                 continue;
@@ -815,7 +819,7 @@ impl LanguageParser for VueParser {
                 symbol
             }));
             let members =
-                self.options_member_symbols(&block, script, &symbols, file_id, symbol_counter);
+                self.options_member_symbols(&block, script, &mut symbols, file_id, symbol_counter);
             symbols.extend(members);
         }
         symbols

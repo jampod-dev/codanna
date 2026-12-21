@@ -98,6 +98,11 @@ impl LanguageBehavior for JavaScriptBehavior {
         crate::parsing::registry::LanguageId::new("javascript")
     }
 
+    /// Members of `export default { ... }` objects
+    fn default_export_owner(&self) -> Option<&'static str> {
+        Some(crate::parsing::javascript::object_methods::DEFAULT_EXPORT_OWNER)
+    }
+
     /// Event-bus, component-event and Vuex channels (`$bus/login`,
     /// `actions/populate`) reach every listener or store function
     fn is_broadcast_call(&self, name: &str) -> bool {

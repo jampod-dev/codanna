@@ -218,6 +218,16 @@ pub trait LanguageBehavior: Send + Sync {
         &[]
     }
 
+    /// The class name in the `ClassMember` scope of a module's default
+    /// export members (JavaScript/TypeScript `export default { login() {} }`).
+    /// With it, `Service.login()` through a default import of that module
+    /// resolves to its `login` member.
+    ///
+    /// Default: no default exports.
+    fn default_export_owner(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Whether a call target names a channel instead of one symbol: an
     /// event or message that every same-name symbol receives (Vue's
     /// `$bus/login` listeners, Vuex's `actions/populate`). The resolver links

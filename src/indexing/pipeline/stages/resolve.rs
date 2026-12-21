@@ -17,7 +17,7 @@
 
 use crate::indexing::pipeline::types::{
     CallerContext, ResolutionContext, ResolvedBatch, ResolvedRelationship, SymbolLookupCache,
-    UnresolvedRelationship,
+    UnresolvedRelationship, segment_suffix_match,
 };
 use crate::parsing::resolution::{GenericInheritanceResolver, ImportOrigin, InheritanceResolver};
 use crate::parsing::{Import, LanguageBehavior, LanguageId};
@@ -129,6 +129,67 @@ impl ResolveStage {
         }
 
         (batch, stats)
+    }
+
+    /// `Service.login()` where `Service` is the caller's default import of a
+    /// module: that module's default-export member `login` (see
+    /// `LanguageBehavior::default_export_owner`), or else its top-level
+    /// function `login` (`export default { login }`). Exactly one match
+    /// resolves; anything else falls through to the other tiers.
+    fn resolve_default_import_member(
+        &self,
+        from_id: SymbolId,
+        unresolved: &UnresolvedRelationship,
+        caller: &CallerContext,
+        context: &ResolutionContext,
+    ) -> Option<ResolvedRelationship> {
+        use crate::symbol::ScopeContext;
+
+        if unresolved.kind != RelationKind::Calls {
+            return None;
+        }
+        let receiver = unresolved.metadata.as_ref()?.receiver.as_deref()?;
+        let owner = self
+            .get_behavior(&caller.language_id)?
+            .default_export_owner()?;
+        let import = context.imports.iter().find(|import| {
+            import.alias.as_deref() == Some(receiver) && import.name.is_none() && !import.is_glob
+        })?;
+        let module = import.path.as_str();
+
+        let in_module: Vec<(SymbolId, bool, bool)> = self
+            .symbol_cache
+            .lookup_candidates(&unresolved.to_name)
+            .into_iter()
+            .filter_map(|id| {
+                let sym = self.symbol_cache.get_ref(id)?;
+                let path = sym.module_path.as_deref()?;
+                if path != module && !segment_suffix_match(path, module) {
+                    return None;
+                }
+                let is_member = matches!(
+                    &sym.scope_context,
+                    Some(ScopeContext::ClassMember { class_name: Some(name) }) if &**name == owner
+                );
+                let is_function = sym.kind == crate::SymbolKind::Function
+                    && !matches!(sym.scope_context, Some(ScopeContext::ClassMember { .. }));
+                Some((id, is_member, is_function))
+            })
+            .collect();
+
+        let members: Vec<SymbolId> = in_module.iter().filter(|c| c.1).map(|c| c.0).collect();
+        let functions: Vec<SymbolId> = in_module.iter().filter(|c| c.2).map(|c| c.0).collect();
+        let to_id = match (members.as_slice(), functions.as_slice()) {
+            ([id], _) => *id,
+            ([], [id]) => *id,
+            _ => return None,
+        };
+        Some(ResolvedRelationship {
+            from_id,
+            to_id,
+            kind: RelationKind::Calls,
+            metadata: unresolved.metadata.clone(),
+        })
     }
 
     /// Resolve a call to a channel (see `LanguageBehavior::is_broadcast_call`)
@@ -298,6 +359,14 @@ impl ResolveStage {
                 .is_some_and(|binding| binding.origin == ImportOrigin::Dangling)
         {
             return None;
+        }
+
+        // `Service.login()` through a default import of a module whose
+        // default export defines `login`
+        if let Some(resolved) =
+            self.resolve_default_import_member(from_id, unresolved, &caller, context)
+        {
+            return Some(resolved);
         }
 
         // For qualified static calls (`Type::method` / `Type.method`), the

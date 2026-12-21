@@ -6,6 +6,7 @@
 //! When migrating or updating the parser, ensure compatibility with ABI-14 features.
 
 use crate::parsing::Import;
+use crate::parsing::javascript::object_methods;
 use crate::parsing::parser::check_recursion_depth;
 use crate::parsing::vue::channels;
 use crate::parsing::{
@@ -2714,8 +2715,20 @@ impl LanguageParser for TypeScriptParser {
         symbol_counter: &mut SymbolCounter,
     ) -> Vec<Symbol> {
         let mut symbols = self.parse(code, file_id, symbol_counter);
-        let owner = self.channel_owner.as_deref();
-        if let Some(channels) = channels::scan_source(&mut self.parser, code, owner) {
+        let Some(tree) = self.parser.parse(code, None) else {
+            return symbols;
+        };
+        let root = tree.root_node();
+
+        // Functions defined as object members: `export default { login() {} }`
+        let methods =
+            object_methods::scan(root, code).symbols(code, &symbols, file_id, symbol_counter);
+        symbols.extend(methods);
+
+        if let Some(channels) = channels::scan_script(root, code, self.channel_owner.as_deref()) {
+            // A Vuex action or mutation is indexed once, as its channel
+            symbols
+                .retain(|s| s.kind != SymbolKind::Method || !channels.is_store_function(s.range));
             symbols.extend(channels.symbols(file_id, symbol_counter));
         }
         symbols
@@ -2776,6 +2789,7 @@ impl LanguageParser for TypeScriptParser {
 
         // Track current function context
         self.extract_calls_recursive(&root, code, None, &mut calls);
+        let calls = object_methods::scan(root, code).credit_plain(code, calls);
 
         // Sends and calls inside listeners or store functions come back,
         // rewritten, from find_method_calls
@@ -2795,13 +2809,27 @@ impl LanguageParser for TypeScriptParser {
         let mut method_calls = Vec::new();
 
         self.extract_method_calls_recursive(&root, code, None, &mut method_calls);
+        let mut plain_calls = Vec::new();
+        self.extract_calls_recursive(&root, code, None, &mut plain_calls);
+
+        // Object methods: credit their calls to them, and add the calls the
+        // walk above dropped for want of a named caller
+        let objects = object_methods::scan(root, code);
+        let reported: std::collections::HashSet<(u32, u16)> = method_calls
+            .iter()
+            .map(|call| call.range)
+            .chain(plain_calls.iter().map(|(_, _, range)| *range))
+            .map(|range| (range.start_line, range.start_column))
+            .collect();
+        let unreported = objects.unreported_calls(root, code, &reported);
+        let mut method_calls = objects.credit(code, method_calls);
+        method_calls.extend(unreported);
 
         let Some(channels) = channels::scan_script(root, code, self.channel_owner.as_deref())
         else {
             return method_calls;
         };
-        let mut plain_calls = Vec::new();
-        self.extract_calls_recursive(&root, code, None, &mut plain_calls);
+        let plain_calls = objects.credit_plain(code, plain_calls);
         channels.merge(plain_calls, method_calls)
     }
 

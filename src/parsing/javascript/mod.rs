@@ -4,6 +4,7 @@ pub mod audit;
 pub mod behavior;
 pub mod definition;
 pub mod jsconfig;
+pub(crate) mod object_methods;
 pub mod parser;
 pub mod resolution;
 

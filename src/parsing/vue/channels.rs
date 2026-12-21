@@ -29,7 +29,7 @@ use crate::symbol::ScopeContext;
 use crate::types::SymbolCounter;
 use crate::{FileId, Range, Symbol, SymbolKind, Visibility};
 use std::collections::HashSet;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 /// Receivers that are the component itself: `this.$emit`, `vm.$on`
 const SELF_RECEIVERS: &[&str] = &["this", "self", "vm", "_this", "that", "_self"];
@@ -162,8 +162,9 @@ pub(crate) struct Channels {
 }
 
 /// Parse `code` and scan it, if it could hold channels
+#[cfg(test)]
 pub(crate) fn scan_source(
-    parser: &mut Parser,
+    parser: &mut tree_sitter::Parser,
     code: &str,
     owner: Option<&str>,
 ) -> Option<Channels> {
@@ -580,6 +581,13 @@ impl Channels {
         &self.endpoints
     }
 
+    /// Whether `range` is exactly a Vuex action or mutation
+    pub(crate) fn is_store_function(&self, range: Range) -> bool {
+        self.endpoints
+            .iter()
+            .any(|endpoint| endpoint.kind == SymbolKind::Function && endpoint.range == range)
+    }
+
     /// Whether a call at `range` is a send or sits in an endpoint: the
     /// method-call side reports it, owned, in its new form
     pub(crate) fn claims(&self, range: Range) -> bool {
@@ -728,7 +736,7 @@ mod tests {
     use super::*;
 
     fn scan_ts(code: &str, owner: Option<&str>) -> Option<Channels> {
-        let mut parser = Parser::new();
+        let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
             .unwrap();

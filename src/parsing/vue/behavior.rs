@@ -57,6 +57,10 @@ impl LanguageBehavior for VueBehavior {
         self.script.is_broadcast_call(name)
     }
 
+    fn default_export_owner(&self) -> Option<&'static str> {
+        self.script.default_export_owner()
+    }
+
     fn configure_symbol(&self, symbol: &mut crate::Symbol, module_path: Option<&str>) {
         self.script.configure_symbol(symbol, module_path);
     }
